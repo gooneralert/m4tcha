@@ -1192,9 +1192,23 @@ ir.FIRE_SETTLE = 1 function ir.awaitFireAndRestore(job,opts)
   end
   local timeout = opts.fireTimeout or ir.FIRE_TIMEOUT
   local start,fired = os.clock(),false
+  -- The old signal is a bytecode side effect (the word after the tail CALL
+  -- flipping to 0xFFFFFFFF) that is tied to one VM build.  The payload's own
+  -- run-once guard sets a Workspace attribute before it does anything else, so
+  -- that attribute says "the payload really started" even if it then errored
+  -- before its tail call.  Both are polled.
+  local function guardRan()
+    if not job.guardKey or not job.guardRunId then
+      return false
+    end
+    local ok,value = pcall(function()
+      return game.Workspace:GetAttribute(job.guardKey)
+    end)
+    return ok and tonumber(value) == job.guardRunId
+  end
   if job.fireAux then
     while os.clock() - start < timeout do
-      if u32(job.fireAux) == 0xFFFFFFFF then
+      if guardRan() or u32(job.fireAux) == 0xFFFFFFFF then
         fired = true break
       end
       yield()
@@ -1206,6 +1220,9 @@ ir.FIRE_SETTLE = 1 function ir.awaitFireAndRestore(job,opts)
     end
   else
     while os.clock() - start < math.min(timeout,0.5) do
+      if guardRan() then
+        fired = true break
+      end
       yield()
     end
   end
@@ -1554,6 +1571,8 @@ function ir.execute(program)
     fcOrig = fcOrig, proto = proto, stackRaise = stackRaise}
   job.appliedSlotVal = carrier
   job.appliedCode0 = code[1] % 4294967296
+  job.guardKey = program.guardKey
+  job.guardRunId = program.guardRunId
   job.nWords = #code do
     local lastCall = ir.lastCallWord(code);
     job.fireAux = lastCall and(codePtr +(lastCall + 1) * 4) or nil
@@ -3048,6 +3067,8 @@ function ir.run(source,opts)
   program.carrier = opts.carrier
   program.kSlots = opts.kSlots
   program.raiseStack = opts.raiseStack
+  program.guardKey = opts.guard ~= false and(opts.guardKey or ir.GUARD_KEY) or nil
+  program.guardRunId = opts.runId
   if opts.check ~= false and ir.checkConstants then
     local missing = ir.checkConstants(program.constants)
     local guardKey = opts.guard ~= false and(opts.guardKey or ir.GUARD_KEY) or nil
