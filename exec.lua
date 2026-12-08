@@ -45,6 +45,11 @@
 --      script reads entry.vtt (a GC value-type tag, 7 = closure) to tell a
 --      closure apart from any other value stored under the same name, so the
 --      tag is derived from entry.type here and vtt == 7 keeps meaning closure.
+--
+-- It also removes the pipeline's two biggest running costs: a getgc() call
+-- walks the whole collector, so every name the script searches for is now
+-- fetched in one batched scan, and the per-read pcall is skipped on hosts
+-- that return 0 for an unmapped address (Matcha does).
 -- ==========================================================================
 local memory_read_raw, memory_write_raw, getgc_raw = memory_read, memory_write, getgc
 
@@ -68,17 +73,100 @@ local GC_TAG_OF_TYPE = {
   ["function"] = 7, userdata = 8, thread = 9,
 }
 
-local function getgc(name)
-  local entries = getgc_raw(name)
-  if type(entries) ~= "table" then
-    return {}
-  end
+-- getgc() walks the whole collector on every call.  The pipeline asks for
+-- about a dozen different names while it searches (carrier candidates, the
+-- import sweep, "new" for string harvesting), so the known set is fetched in
+-- one batched scan and then served from a table.  A name the first walk did
+-- not cover costs exactly one more scan.
+local GC_QUERY_NAMES = {"Create", "Update", "Character", "Player", "Frame", "new"}
+local gcIndex, gcScanned, gcListed = nil, nil, nil
+
+local function gcTag(entries)
   for _, entry in ipairs(entries) do
     if entry.vtt == nil then
       entry.vtt = GC_TAG_OF_TYPE[entry.type]
     end
   end
   return entries
+end
+
+local function gcCollect(entries)
+  local kept = 0
+  for _, entry in ipairs(entries) do
+    local key = entry.key
+    if type(key) == "string" then
+      local list = gcIndex[key]
+      if not list then
+        list = {}
+        gcIndex[key] = list
+      end
+      list[#list + 1] = entry
+      kept = kept + 1
+    end
+  end
+  return kept
+end
+
+local function gcScan(names)
+  gcIndex = gcIndex or {}
+  gcScanned = gcScanned or {}
+  local want = {}
+  for _, name in ipairs(names) do
+    if type(name) == "string" and not gcScanned[name] then
+      gcScanned[name] = true
+      want[#want + 1] = name
+    end
+  end
+  if #want == 0 then
+    return
+  end
+  if gcListed ~= false then
+    local ok, entries = pcall(getgc_raw, want)
+    if ok and type(entries) == "table" and(gcCollect(gcTag(entries)) > 0 or #want == 1) then
+      gcListed = true
+      return
+    end
+    if ok and type(entries) == "table" then
+      if gcListed then
+        return
+      end
+      -- a multi-name answer with no matches before list support was proven:
+      -- real, or a host that drops the list argument?
+      local probe = getgc_raw(want[1])
+      if type(probe) == "table" and #probe > 0 then
+        gcListed = false
+      else
+        gcListed = true
+        return
+      end
+    else
+      gcListed = false
+    end
+  end
+  for _, name in ipairs(want) do
+    local list = getgc_raw(name)
+    if type(list) ~= "table" then
+      list = {}
+    end
+    gcIndex[name] = gcTag(list)
+  end
+end
+
+local function getgc(name)
+  if type(name) ~= "string" then
+    return {}
+  end
+  if not gcIndex then
+    gcScan(GC_QUERY_NAMES)
+  end
+  if not gcScanned[name] then
+    gcScan({name})
+  end
+  return gcIndex[name] or {}
+end
+
+local function gcReset()
+  gcIndex, gcScanned = nil, nil
 end
 
 -- Packaging of number and Vector3 constants uses string.pack/string.unpack.
@@ -133,11 +221,21 @@ local ir = {}
 local fail = function(message)
   assert(false,tostring(message))
 end
+-- Matcha returns 0 for an unmapped address instead of raising, and these two
+-- run hundreds of thousands of times while the VM is scanned, so on such a
+-- host the pcall is pure overhead.  Probed once; a host that raises keeps it.
+local READS_SAFE = not not select(1, pcall(memory_read, "uintptr_t", 0))
 local function rq(addr)
+  if READS_SAFE then
+    return memory_read("uintptr_t", addr) or 0
+  end
   local ok,value = pcall(memory_read,"uintptr_t",addr)
   return ok and value or 0
 end
 local function ri(addr)
+  if READS_SAFE then
+    return memory_read("int32_t", addr) or 0
+  end
   local ok,value = pcall(memory_read,"int32_t",addr)
   return ok and value or 0
 end
@@ -163,15 +261,18 @@ local function rstr(ptr)
   if len <= 0 or len > 300 then
     return ""
   end
-  local ok,text = pcall(function()
-    return memory_read("string",ptr + 0x18,len)
-  end)
+  if READS_SAFE then
+    local text = memory_read("string",ptr + 0x18,len)
+    return type(text) == "string" and text or ""
+  end
+  local ok,text = pcall(memory_read,"string",ptr + 0x18,len)
   return ok and type(text) == "string" and text or ""
 end
 local function ktag(entry)
   return u32(entry + 0xC) % 256
 end
-ir.rq,ir.ri,ir.u32,ir.rstr,ir.ktag = rq,ri,u32,rstr,ktag
+ir.rq,ir.ri,ir.u32,ir.rstr,ir.ktag,ir.gcReset = rq,ri,u32,rstr,ktag,gcReset
+ir.gcPrefetch = gcScan
 local OFF_CODE,OFF_K,OFF_SIZECODE,OFF_SIZEK = 0x70,0x78,0xA8,0xAC
 ir.MAXSTACK = 0x7
 ir.NUMPARAMS = 0x5
@@ -458,6 +559,9 @@ function ir.cache()
 end
 function ir.clearCache()
   _G.__irx_c = nil
+  if ir.gcReset then
+    ir.gcReset()
+  end
 end
 local function findStringInProto(proto,target)
   if not proto or proto < 0x10000 then
@@ -524,6 +628,10 @@ function ir.harvestString(target,protos)
     ptr = ir.globalKeyString(target)
   end
   if not ptr then
+    if ir._stringConstants and ir.gcPrefetch then
+      ir.gcPrefetch(ir._stringConstants) -- one walk for every constant string name
+      ir._stringConstants = nil
+    end
     ptr = ir.scanSameVM(target,{target},400)
   end
   if ptr then
@@ -563,8 +671,8 @@ function ir.buildVmStrings(opts)
       if ktag(entry) == 5 then
         local ptr = rq(entry)
         if isPtrTagged(ptr,5) then
-          local ok,text = pcall(rstr,ptr)
-          if ok and type(text) == "string" and #text > 0 and strings[text] == nil then
+          local text = rstr(ptr)
+          if type(text) == "string" and #text > 0 and strings[text] == nil then
             strings[text] = ptr;
             stringCount = stringCount + 1
           end
@@ -605,8 +713,8 @@ function ir.buildVmStrings(opts)
           if stringCount >= chainCap then
             break
           end
-          local ok,text = pcall(rstr,nextPtr)
-          if ok and type(text) == "string" and #text > 0 and strings[text] == nil then
+          local text = rstr(nextPtr)
+          if type(text) == "string" and #text > 0 and strings[text] == nil then
             strings[text] = nextPtr;
             stringCount = stringCount + 1;
             chainCount = chainCount + 1
@@ -879,24 +987,30 @@ function ir.carrierProto()
   end
 end
 function ir.globalKeyString(target)
-  local globals = ir.globalsTable()
-  if not globals then
-    return
-  end
-  local capacity = 2 ^(math.floor(u32(globals + 4) / 16777216) % 256)
-  local nodes = rq(globals + OFF_PROTO)
-  if nodes < 0x10000 or capacity > 65536 then
-    return
-  end
-  for i = 0,capacity - 1 do
-    local node = nodes + i * NODE_STRIDE
-    if u32(node + 0x1C) % 16 == 5 then
-      local keyPtr = rq(node + 0x10)
-      if isPtrTagged(keyPtr,5) and rstr(keyPtr) == target then
-        return keyPtr
+  local cache = ir.cache()
+  local index = cache.globalKeyIndex
+  if not index then
+    index = {}
+    local globals = ir.globalsTable()
+    local capacity = globals and 2 ^(math.floor(u32(globals + 4) / 16777216) % 256)
+    local nodes = globals and rq(globals + OFF_PROTO)
+    if nodes and nodes >= 0x10000 and capacity and capacity <= 65536 then
+      for i = 0,capacity - 1 do
+        local node = nodes + i * NODE_STRIDE
+        if u32(node + 0x1C) % 16 == 5 then
+          local keyPtr = rq(node + 0x10)
+          if isPtrTagged(keyPtr,5) then
+            local text = rstr(keyPtr)
+            if text ~= "" and index[text] == nil then
+              index[text] = keyPtr
+            end
+          end
+        end
       end
     end
+    cache.globalKeyIndex = index
   end
+  return index[target]
 end
 function ir.scanSameVM(target,queries,limit)
   limit = limit or 400
@@ -2866,6 +2980,15 @@ end
 function ir.run(source,opts)
   opts = opts or {}
   assert(ir.execute,"IR.run needs ir_inject.lua loaded first (IR.execute is missing)")
+  local marks,phase = {},os.clock()
+  local function mark(label)
+    local now = os.clock()
+    marks[#marks + 1] = string.format("%s %.0fms",label,(now - phase) * 1000)
+    phase = now
+  end
+  if ir.gcReset then
+    ir.gcReset()
+  end
   if opts.runId == nil then
     _G.__irx_n =((_G.__irx_n or 0) % 32000) + 1
     opts = setmetatable({runId = _G.__irx_n},{__index = opts})
@@ -2896,8 +3019,16 @@ function ir.run(source,opts)
       opts = setmetatable({maxStack = maxStack},{__index = opts})
     end
   end
+  mark("carrier")
   local guarded = ir.guardedSource(source,opts)
   local program = ir.compile(guarded,opts)
+  local stringNames = {}
+  for _,constant in ipairs(program.constants) do
+    if constant.string then
+      stringNames[#stringNames + 1] = constant.string
+    end
+  end
+  ir._stringConstants = #stringNames > 0 and stringNames or nil
   if opts.check ~= false and opts.synth ~= false and ir.harvestString then
     local synth,missingList = {},{}
     for _,constant in ipairs(program.constants) do
@@ -2911,6 +3042,7 @@ function ir.run(source,opts)
       note("IR.run: built with string.char (not in game memory): " .. table.concat(missingList,", "))
     end
   end
+  mark("compile")
   program.redirect = redirect
   program.params = opts.params
   program.carrier = opts.carrier
@@ -2926,7 +3058,10 @@ function ir.run(source,opts)
     end
     assert(#missing == 0,"IR.run: these constants are not in game memory (cannot mint strings): " .. table.concat(missing,", "))
   end
+  mark("constants")
   local job = ir.execute(program)
+  mark("inject")
+  ir.lastTiming = marks
   if opts.dryRun or opts.keep then
     return job
   end
@@ -2939,7 +3074,9 @@ end
 -- ==========================================================================
 -- entry point
 -- ==========================================================================
-local function main(source)
+local function main(source,opts)
+  opts = opts or {}
+  local timing = opts.timing or _G.__irx_timing
   log("Injecting...")
   local ok,job = pcall(ir.run,source,{keep = true})
   if not ok then
@@ -2958,6 +3095,15 @@ local function main(source)
     log(string.format("Script ran - %dms",(os.clock() - start) * 1000))
   else
     warnLog("Script did not run (timed out) - restored")
+  end
+  if timing then
+    local marks = {}
+    for _,item in ipairs(ir.lastTiming or {}) do
+      marks[#marks + 1] = item
+    end
+    marks[#marks + 1] = string.format("fire %.0fms",(os.clock() - start) * 1000)
+    _G.IR.lastTiming = marks
+    log("IR timing: " .. table.concat(marks,", "))
   end
 end
 _G.IR = {run = main}
