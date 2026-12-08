@@ -272,7 +272,6 @@ local function ktag(entry)
   return u32(entry + 0xC) % 256
 end
 ir.rq,ir.ri,ir.u32,ir.rstr,ir.ktag,ir.gcReset = rq,ri,u32,rstr,ktag,gcReset
-ir.gcPrefetch = gcScan
 local OFF_CODE,OFF_K,OFF_SIZECODE,OFF_SIZEK = 0x70,0x78,0xA8,0xAC
 ir.MAXSTACK = 0x7
 ir.NUMPARAMS = 0x5
@@ -585,6 +584,9 @@ end
 function ir.harvestString(target,protos)
   local cache = ir.cache()
   local ptr = cache.strings[target]
+  if ptr == false then
+    return nil -- known miss: the search below is expensive and cannot succeed
+  end
   if ptr and isPtrTagged(ptr,5) and rstr(ptr) == target then
     return ptr
   end
@@ -628,14 +630,12 @@ function ir.harvestString(target,protos)
     ptr = ir.globalKeyString(target)
   end
   if not ptr then
-    if ir._stringConstants and ir.gcPrefetch then
-      ir.gcPrefetch(ir._stringConstants) -- one walk for every constant string name
-      ir._stringConstants = nil
-    end
-    ptr = ir.scanSameVM(target,{target},400)
+    ptr = ir.scanSameVM(target,{"Update","Create"},400)
   end
   if ptr then
     cache.strings[target] = ptr
+  else
+    cache.strings[target] = false
   end
   return ptr
 end
@@ -1343,6 +1343,13 @@ function ir.findCameraAnchor()
   return fallback
 end
 function ir.findRedirect(spec)
+  local cache = ir.cache()
+  local key = spec.func .. "|" .. tostring(spec.import) .. "|" .. tostring(spec.uniq) .. "|" .. tostring(spec.fastcallId)
+  cache.redirects = cache.redirects or {}
+  local memo = cache.redirects[key]
+  if memo and isPtrTagged(memo.proto,0x0E) and rq(memo.proto + OFF_K) == memo.code and rq(memo.proto + OFF_CODE) == memo.kptr and ktag(memo.kptr + memo.importK * 16) == 7 then
+    return {slot = memo.kptr + memo.importK * 16,code = memo.code,fcPcs = memo.fcPcs,proto = memo.proto}
+  end
   local candidates = {}
   for _,object in ipairs(getgc(spec.func)) do
     if object.vtt == 7 and object.addr then
@@ -1425,6 +1432,7 @@ function ir.findRedirect(spec)
     end
     assert(#fastcallPcs > 0,"fastcallId " .. spec.fastcallId .. " given but no FASTCALL1 found before any " .. spec.import .. " GETIMPORT")
   end
+  cache.redirects[key] = {proto = chosen.proto,kptr = chosen.kptr,importK = importK,code = chosen.code,fcPcs = fastcallPcs}
   return {slot = chosen.kptr + importK * 16,code = chosen.code,fcPcs = fastcallPcs,proto = chosen.proto}
 end
 function ir.checkConstants(constants,protos)
@@ -3041,13 +3049,6 @@ function ir.run(source,opts)
   mark("carrier")
   local guarded = ir.guardedSource(source,opts)
   local program = ir.compile(guarded,opts)
-  local stringNames = {}
-  for _,constant in ipairs(program.constants) do
-    if constant.string then
-      stringNames[#stringNames + 1] = constant.string
-    end
-  end
-  ir._stringConstants = #stringNames > 0 and stringNames or nil
   if opts.check ~= false and opts.synth ~= false and ir.harvestString then
     local synth,missingList = {},{}
     for _,constant in ipairs(program.constants) do
